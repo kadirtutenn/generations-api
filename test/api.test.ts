@@ -3,10 +3,11 @@ import { randomUUID } from 'node:crypto';
 import { after, before, test } from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
 import { Pool } from 'pg';
-import { buildApp } from '../src/app.ts';
-import { createCache } from '../src/cache.ts';
-import { generate } from '../src/generate.ts';
-import type { AiProvider } from '../src/provider.ts';
+import { buildApp } from '../src/adapters/http.ts';
+import { createRedisClient, keysFor, redisCache } from '../src/adapters/redis.ts';
+import { postgresStore } from '../src/adapters/postgres.ts';
+import { generations } from '../src/core/generations.ts';
+import type { AiProvider } from '../src/core/ports.ts';
 
 const url = '/v1/generations';
 const calls: string[] = [];
@@ -22,21 +23,23 @@ const provider: AiProvider = {
 
 function instance() {
   const db = new Pool({ connectionString: process.env.DATABASE_URL });
-  const cache = createCache();
-  const app = buildApp({ db, cache, provider, timeoutMs: 80 });
-  return { db, cache, app };
+  const redis = createRedisClient();
+  const app = buildApp(generations({
+    store: postgresStore(db), cache: redisCache(redis), provider, timeoutMs: 100,
+  }));
+  return { db, redis, app };
 }
 
 const first = instance();
 const second = instance();
 const { db, app } = first;
 before(async () => {
-  await Promise.all([first.cache.connect(), second.cache.connect()]);
+  await Promise.all([first.redis.connect(), second.redis.connect()]);
 });
 after(async () => {
   for (const server of [first, second]) {
     await server.app.close();
-    server.cache.destroy();
+    server.redis.destroy();
     await server.db.end();
   }
 });
@@ -165,12 +168,99 @@ test('a failed history insert cannot leave a charge or a cached result', async (
   const user = randomUUID();
   // PostgreSQL rejects NUL in text. Fail *after* a successful provider call.
   const badOutput = { async generate() { return 'invalid\0text'; } };
-  const deps = { db, cache: first.cache, provider: badOutput };
-  await assert.rejects(generate(deps, user, user), { code: '22021' });
+  const service = generations({ store: postgresStore(db), cache: redisCache(first.redis), provider: badOutput });
+  await assert.rejects(service.generate(user, user), { code: '22021' });
   assert.deepEqual(await counts(user), { entries: 0, used: 0 });
 
   const retry = await post(user, user, second.app);
   assert.equal(retry.statusCode, 201);
   assert.equal(retry.json().cached, false);
   assert.deepEqual(await counts(user), { entries: 1, used: 1 });
+});
+
+test('singleflight shares the last slot across ten equivalent requests on two instances', async () => {
+  const user = randomUUID();
+  await db.query("INSERT INTO daily_usage VALUES ($1, (now() AT TIME ZONE 'UTC')::date, 4)", [user]);
+  const start = calls.length;
+  const prompts = Array.from({ length: 10 }, (_, i) => i % 2 ? ` Merhaba  ${user} ` : `MERHABA ${user}`);
+  const responses = await Promise.all(prompts.map((prompt, i) =>
+    post(user, prompt, i % 2 ? first.app : second.app)));
+  const entries = responses.map((response, i) => {
+    assert.equal(response.statusCode, 201);
+    const entry = response.json();
+    assert.equal(entry.prompt, prompts[i].trim());
+    assert.equal(entry.result, 'Sonuç: merhaba ' + user);
+    return entry;
+  });
+  assert.equal(new Set(entries.map(e => e.id)).size, 10);
+  assert.equal(entries.filter(e => e.cached === true).length, 9);
+  assert.equal(entries.filter(e => e.cached === false).length, 1);
+  assert.equal(calls.length - start, 1);
+  assert.deepEqual(await counts(user), { entries: 10, used: 5 });
+
+  const [result, lease] = keysFor(user, 'merhaba ' + user);
+  assert.equal(await first.redis.exists(lease), 0);
+  const ttl = await first.redis.ttl(result);
+  assert.ok(ttl > 590 && ttl <= 600);
+});
+
+test('a crashed owner leaves a temporary lease, then a waiter takes over', async () => {
+  const user = randomUUID();
+  const [, lease] = keysFor(user, user);
+  await first.redis.set(lease, 'orphan', { PX: 70 });
+  const start = calls.length;
+  const response = await post(user, user, second.app);
+  assert.equal(response.statusCode, 201);
+  assert.equal(response.json().cached, false);
+  assert.equal(await first.redis.exists(lease), 0);
+  assert.equal(calls.length - start, 1);
+  assert.deepEqual(await counts(user), { entries: 1, used: 1 });
+});
+
+test('a late owner cannot overwrite the result or release a newer lease', async () => {
+  const user = randomUUID();
+  const [result, lease] = keysFor(user, user);
+  const lateProvider = {
+    async generate() {
+      // Simulate expiry and reacquisition during provider execution.
+      await second.redis.set(lease, 'successor', { PX: 5000 });
+      return 'late';
+    },
+  };
+  const service = generations({
+    store: postgresStore(db), cache: redisCache(first.redis), provider: lateProvider,
+  });
+  await service.generate(user, user);
+  assert.equal(await second.redis.get(lease), 'successor');
+  assert.equal(await second.redis.get(result), null);
+});
+
+test('an exhausted user releases the lease and a different user can populate the shared cache', async () => {
+  const user = randomUUID();
+  await db.query("INSERT INTO daily_usage VALUES ($1, (now() AT TIME ZONE 'UTC')::date, 5)", [user]);
+  const start = calls.length;
+  assert.equal((await post(user, user)).statusCode, 429);
+  assert.equal(calls.length, start);
+  assert.equal(await first.redis.exists(keysFor(user, user)), 0);
+  assert.equal((await post(randomUUID(), user, second.app)).statusCode, 201);
+  assert.equal((await post(user, user)).json().cached, true);
+  assert.equal(calls.length - start, 1);
+  assert.deepEqual(await counts(user), { entries: 1, used: 5 });
+});
+
+test('a disconnected Redis client loses reuse but cannot bypass the PostgreSQL quota', async () => {
+  const user = randomUUID();
+  const disconnected = createRedisClient();
+  await disconnected.connect();
+  disconnected.destroy();
+  const service = generations({ store: postgresStore(db), cache: redisCache(disconnected), provider });
+  const offline = buildApp(service);
+  try {
+    const responses = await Promise.all(Array.from({ length: 6 }, () => post(user, user, offline)));
+    assert.equal(responses.filter(r => r.statusCode === 201).length, 5);
+    assert.equal(responses.filter(r => r.statusCode === 429).length, 1);
+    assert.deepEqual(await counts(user), { entries: 5, used: 5 });
+  } finally {
+    await offline.close();
+  }
 });

@@ -1,8 +1,5 @@
 import { setTimeout as wait } from 'node:timers/promises';
-
-export interface AiProvider {
-  generate(normalized: string, signal: AbortSignal): Promise<string>;
-}
+import type { AiProvider } from '../core/ports.ts';
 
 export const fakeProvider: AiProvider = {
   async generate(prompt, signal) {

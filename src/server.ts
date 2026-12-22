@@ -1,7 +1,9 @@
 import { Pool } from 'pg';
-import { buildApp } from './app.ts';
-import { createCache } from './cache.ts';
-import { fakeProvider } from './provider.ts';
+import { buildApp } from './adapters/http.ts';
+import { createRedisClient, redisCache } from './adapters/redis.ts';
+import { postgresStore } from './adapters/postgres.ts';
+import { generations } from './core/generations.ts';
+import { fakeProvider } from './adapters/fake-provider.ts';
 
 const db = new Pool({
   connectionString: process.env.DATABASE_URL,
@@ -11,12 +13,17 @@ const db = new Pool({
   idle_in_transaction_session_timeout: 10_000,
 });
 db.on('error', error => console.error('PostgreSQL:', error.message));
-const cache = createCache();
-void cache.connect().catch(error => console.warn(error.message));
+const redis = createRedisClient();
+void redis.connect().catch(error => console.warn(error.message));
 
-const app = buildApp({ db, cache, provider: fakeProvider });
+const service = generations({
+  store: postgresStore(db),
+  cache: redisCache(redis),
+  provider: fakeProvider,
+});
+const app = buildApp(service);
 app.addHook('onClose', async () => {
-  if (cache.isOpen) cache.destroy();
+  if (redis.isOpen) redis.destroy();
   await db.end();
 });
 process.once('SIGTERM', () => app.close());

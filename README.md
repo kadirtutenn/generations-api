@@ -1,6 +1,6 @@
 # Generations
 
-Docker Compose runs Node.js 24, PostgreSQL 17 and Redis 7. PostgreSQL applies the migration on first boot.
+Node.js 24, PostgreSQL 17, Redis 7. Compose applies the migration on first boot.
 
 ```sh
 docker compose up -d --build
@@ -10,17 +10,25 @@ curl -H 'X-User-Id: demo' -H 'Content-Type: application/json' \
   -d '{"prompt":"merhaba"}' http://localhost:3000/v1/generations
 ```
 
-Repeat with `MERHABA`, then GET the same URL with the user header to see both entries.
+## Hexagonal monolith
 
-## Correctness
+[Fastify](src/adapters/http.ts) calls the [core](src/core/generations.ts). [server.ts](src/server.ts) wires three [ports](src/core/ports.ts) to PostgreSQL, Redis and a fake provider.
 
-A conditional UPSERT locks the user’s UTC-day row and admits at most five generations. Usage and history commit together, so provider failures roll back the charge.
+```mermaid
+flowchart LR
+    HTTP[Fastify] --> Core[Generations]
+    Core --> ResultCache --> Redis
+    Core --> GenerationStore --> PostgreSQL
+    Core --> AiProvider --> Fake
+```
 
-Redis comes first because cached results remain free even at quota. Cold requests for one user serialize during generation and hold database connections. Simultaneous identical misses can duplicate work.
+A conditional UPSERT locks each user's UTC-day row through generation, admitting at most five charges. Charges and history commit together or roll back.
+
+Redis shares results globally. Singleflight combines concurrent misses per user and normalized prompt so ten identical requests can cost one credit while recording ten entries. Lease expiry during long database waits can duplicate work.
 
 ## History
 
-The index filters by user, then orders by timestamp and ID to break ties. Each explain run seeds 100,000 rows for one new user. Row 21 signals another page.
+The index filters by user and orders by timestamp then ID, breaking ties. The script seeds 100,000 rows. Row 21 signals another page.
 
 ```text
 Limit (actual rows=21 loops=1)
@@ -32,11 +40,11 @@ Execution Time: 0.042 ms
 
 ## Delivery
 
-AI-assisted implementation and verification took about 10 minutes, excluding personal review. Codex helped design, implement and test the service. Verification included seven integration tests, live HTTP requests, an API restart and a Redis pause.
+About 20 minutes of AI-assisted development, excluding personal review. Codex helped with design, implementation and tests. Verification included twelve integration tests, an API crash and a Redis pause.
 
 ## Ten instances, one minute without Redis
 
-- PostgreSQL still enforces one shared daily limit across all instances.
-- Redis reads and writes each have a 150 ms budget. Misses can charge repeats or return 429 for previously cached prompts.
-- During a short Redis pause, an exhausted user got 429 in 170 ms. After recovery, the same prompt returned a free 201 in 6 ms.
-- I would add a circuit breaker, cap provider concurrency and size connection pools against the shared database budget.
+- PostgreSQL still enforces the shared limit. Each replica needs a connection budget because provider calls hold transactions open.
+- After a Redis error or 150 ms timeout, requests bypass caching and singleflight. Repeats may consume quota or return 429.
+- Redis recovery restores reuse. Expired results need regeneration.
+- I would add a circuit breaker and cap provider concurrency to contain the extra load.
