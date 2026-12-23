@@ -1,50 +1,63 @@
-# Generations
+# Generations API
 
-Node.js 24, PostgreSQL 17, Redis 7. Compose applies the migration on first boot.
+Five generations per user per UTC day. Cache hits are free.
+
+## Run locally
+
+Node.js 24 (TypeScript), PostgreSQL 17, Redis 7 and a simulated provider.
 
 ```sh
-docker compose up -d --build
+docker compose up -d --build --wait
 docker compose exec api npm test
-docker compose exec api npm run explain
-curl -H 'X-User-Id: demo' -H 'Content-Type: application/json' \
-  -d '{"prompt":"merhaba"}' http://localhost:3000/v1/generations
+```
+
+Expect one charge and two history entries on first run.
+
+```sh
+url=http://localhost:3000/v1/generations
+for prompt in merhaba MERHABA; do
+  curl -sS "$url" -H 'X-User-Id: demo' -H 'Content-Type: application/json' \
+    -d "{\"prompt\":\"$prompt\"}"
+  echo
+done
+curl -sS "$url?limit=2" -H 'X-User-Id: demo'
 ```
 
 ## Hexagonal monolith
 
-[Fastify](src/adapters/http.ts) calls the [core](src/core/generations.ts). [server.ts](src/server.ts) wires three [ports](src/core/ports.ts) to PostgreSQL, Redis and a fake provider.
-
 ```mermaid
 flowchart LR
-    HTTP[Fastify] --> Core[Generations]
-    Core --> ResultCache --> Redis
-    Core --> GenerationStore --> PostgreSQL
-    Core --> AiProvider --> Fake
+    Fastify-->Core
+    Core-->GenerationStore-->PostgreSQL
+    Core-->ResultCache-->Redis
+    Core-->AiProvider-->FakeProvider
 ```
 
-A conditional UPSERT locks each user's UTC-day row through generation, admitting at most five charges. Charges and history commit together or roll back.
+The [core](src/core/generations.ts) passes a callback to the [PostgreSQL adapter](src/adapters/postgres.ts) so generation starts only after a conditional UPSERT reserves quota. Concurrent writers serialize on the user’s daily row. Usage and history commit or roll back together.
 
-Redis shares results globally. Singleflight combines concurrent misses per user and normalized prompt so ten identical requests can cost one credit while recording ten entries. Lease expiry during long database waits can duplicate work.
+[Redis](src/adapters/redis.ts) shares results across users by normalized prompt for ten minutes. Singleflight coalesces matching requests from the same user. Lease expiry can cause duplicate work.
 
 ## History
 
-The index filters by user and orders by timestamp then ID, breaking ties. The script seeds 100,000 rows. Row 21 signals another page.
+The [index](migrations/001_initial.sql) matches the user filter and descending timestamp order. ID breaks ties.
+
+`docker compose exec api npm run explain` seeds 100,000 rows.
 
 ```text
 Limit (actual rows=21 loops=1)
   ->  Index Scan using history_by_user on generations (actual rows=21 loops=1)
-        Index Cond: ((user_id = 'seed-9c991c62-cfbb-4325-9ef6-d192f4433096'::text) AND (ROW(created_at, id) < ROW('2026-01-01 00:00:01+00'::timestamp with time zone, '1'::bigint)))
-Planning Time: 0.171 ms
-Execution Time: 0.042 ms
+        Index Cond: ((user_id = 'seed-40414285-27b8-421d-a832-b64683cf1a36'::text) AND (ROW(created_at, id) < ROW('2026-01-01 00:00:01+00'::timestamp with time zone, '1'::bigint)))
+Planning Time: 0.119 ms
+Execution Time: 0.029 ms
 ```
 
 ## Delivery
 
-About 20 minutes of AI-assisted development, excluding personal review. Codex helped with design, implementation and tests. Verification included twelve integration tests, an API crash and a Redis pause.
+Implementation took about 30 minutes before review. Codex assisted with design, code and tests. Verification included 12 integration tests, an API crash and a Redis pause.
 
-## Ten instances, one minute without Redis
+## What if Redis goes down for one minute across ten instances?
 
-- PostgreSQL still enforces the shared limit. Each replica needs a connection budget because provider calls hold transactions open.
-- After a Redis error or 150 ms timeout, requests bypass caching and singleflight. Repeats may consume quota or return 429.
-- Redis recovery restores reuse. Expired results need regeneration.
-- I would add a circuit breaker and cap provider concurrency to contain the extra load.
+- All ten instances still enforce one shared daily limit through PostgreSQL.
+- After a Redis error or a 150 ms timeout, requests bypass caching and singleflight. Repeats can consume quota or return 429.
+- Once Redis recovers, unexpired keys can serve hits again. Results generated during the outage may need regeneration.
+- I would add a circuit breaker, cap provider concurrency and budget database connections across replicas. Each generation holds a connection and a row lock while waiting for the provider.
