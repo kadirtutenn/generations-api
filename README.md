@@ -53,7 +53,7 @@ Execution Time: 0.029 ms
 
 ## Delivery
 
-Implementation took about 30 minutes; review fixes took 15 more. Codex and Claude assisted with design, code and tests. Verification included 16 integration tests, an API crash and a Redis pause.
+Design and review took about 2 hours; implementation took 45 minutes. Codex and Claude assisted with design, code and tests. Verification included 16 integration tests, an API crash and a Redis pause.
 
 ## What if Redis goes down for one minute across ten instances?
 
