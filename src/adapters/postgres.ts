@@ -1,34 +1,28 @@
-import type { Pool, PoolClient } from 'pg';
+import type { Pool } from 'pg';
 import type { Cursor, Entry, GenerationStore } from '../core/ports.ts';
 
 export function postgresStore(db: Pool): GenerationStore {
   return {
     async createWithQuota(user, prompt, limit, produce) {
-      const client = await db.connect();
-      try {
-        await client.query('BEGIN');
-        // Concurrent writers wait on this key and recheck the predicate after the winner commits.
-        const claim = await client.query(`
-          INSERT INTO daily_usage (user_id, utc_day, used)
-          VALUES ($1, (statement_timestamp() AT TIME ZONE 'UTC')::date, 1)
-          ON CONFLICT (user_id, utc_day) DO UPDATE
-            SET used = daily_usage.used + 1
-            WHERE daily_usage.used < $2
-          RETURNING used`, [user, limit]);
-        if (!claim.rowCount) {
-          await client.query('ROLLBACK');
-          return null;
-        }
+      // The conditional UPSERT is atomic on its own: concurrent writers recheck the predicate.
+      // No transaction spans the provider call, so waiting holds no connection or row lock.
+      const claim = await db.query(`
+        INSERT INTO daily_usage (user_id, utc_day, used)
+        VALUES ($1, (statement_timestamp() AT TIME ZONE 'UTC')::date, 1)
+        ON CONFLICT (user_id, utc_day) DO UPDATE
+          SET used = daily_usage.used + 1
+          WHERE daily_usage.used < $2
+        RETURNING utc_day::text AS day`, [user, limit]);
+      if (!claim.rowCount) return null;
 
-        const result = await produce();
-        const entry = await save(client, user, prompt, result, false);
-        await client.query('COMMIT');
-        return entry;
+      try {
+        return await save(db, user, prompt, await produce(), false);
       } catch (error) {
-        await client.query('ROLLBACK');
+        // Refund the day that was charged, even if midnight has passed.
+        // A crash before this point loses the slot, but never exceeds the limit.
+        await db.query('UPDATE daily_usage SET used = used - 1 WHERE user_id = $1 AND utc_day = $2',
+          [user, claim.rows[0].day]);
         throw error;
-      } finally {
-        client.release();
       }
     },
 
@@ -45,8 +39,7 @@ export function postgresStore(db: Pool): GenerationStore {
 
 const fields = 'id, prompt, result, cached, created_at AS "createdAt"';
 
-async function save(db: Pool | PoolClient, user: string, prompt: string,
-                    result: string, cached: boolean) {
+async function save(db: Pool, user: string, prompt: string, result: string, cached: boolean) {
   const { rows } = await db.query<Entry>(`
     INSERT INTO generations (user_id, prompt, result, cached)
     VALUES ($1, $2, $3, $4)

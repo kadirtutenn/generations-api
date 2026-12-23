@@ -96,7 +96,7 @@ test('normalization shares the result across users but history keeps their spell
   assert.deepEqual(await counts(other), { entries: 1, used: 0 });
 });
 
-test('failed calls roll back even at the last slot and never populate Redis', async () => {
+test('failed calls are refunded even at the last slot and never populate Redis', async () => {
   const user = randomUUID();
   await db.query("INSERT INTO daily_usage VALUES ($1, (now() AT TIME ZONE 'UTC')::date, 4)", [user]);
   const start = calls.length;
@@ -109,6 +109,34 @@ test('failed calls roll back even at the last slot and never populate Redis', as
   const pair = await Promise.all([post(user, user), post(user, user + '2')]);
   assert.deepEqual(pair.map(r => r.statusCode).sort(), [201, 429]);
   assert.deepEqual(await counts(user), { entries: 1, used: 5 });
+});
+
+test('pending provider calls run in parallel without holding database connections', async () => {
+  const user = randomUUID();
+  const small = new Pool({ connectionString: process.env.DATABASE_URL, max: 1 });
+  const allStarted = Promise.withResolvers<void>();
+  let started = 0;
+  const gated: AiProvider = {
+    async generate(prompt) {
+      if (++started === 5) allStarted.resolve();
+      await allStarted.promise;
+      // The only connection must still be free while all five calls are pending.
+      await small.query('SELECT 1');
+      return prompt;
+    },
+  };
+  const service = generations({
+    store: postgresStore(small), cache: redisCache(first.redis), provider: gated, timeoutMs: 1000,
+  });
+  try {
+    const prompts = Array.from({ length: 5 }, (_, i) => user + i);
+    await Promise.all(prompts.map(prompt => service.generate(user, prompt)));
+    const repeats = await Promise.all(prompts.map(prompt => service.generate(user, prompt)));
+    assert.ok(repeats.every(entry => entry.cached));
+    assert.deepEqual(await counts(user), { entries: 10, used: 5 });
+  } finally {
+    await small.end();
+  }
 });
 
 test('history uses both keys, isolates users and ignores newer inserts between pages', async () => {

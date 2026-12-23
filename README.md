@@ -33,7 +33,7 @@ flowchart LR
     Core-->AiProvider-->FakeProvider
 ```
 
-The [core](src/core/generations.ts) passes a callback to the [PostgreSQL adapter](src/adapters/postgres.ts) so generation starts only after a conditional UPSERT reserves quota. Concurrent writers serialize on the user’s daily row. Usage and history commit or roll back together.
+The [core](src/core/generations.ts) passes a callback to the [PostgreSQL adapter](src/adapters/postgres.ts) so generation starts only after a conditional UPSERT reserves quota. Concurrent writers serialize on the user’s daily row. Failures refund the slot; a crash mid-generation loses it until UTC midnight.
 
 [Redis](src/adapters/redis.ts) shares results across users by normalized prompt for ten minutes. Singleflight coalesces matching requests from the same user. Lease expiry can cause duplicate work.
 
@@ -53,11 +53,11 @@ Execution Time: 0.029 ms
 
 ## Delivery
 
-Implementation took about 30 minutes before review. Codex assisted with design, code and tests. Verification included 12 integration tests, an API crash and a Redis pause.
+Implementation took about 30 minutes before review. Codex assisted with design, code and tests. Verification included 13 integration tests, an API crash and a Redis pause.
 
 ## What if Redis goes down for one minute across ten instances?
 
 - All ten instances still enforce one shared daily limit through PostgreSQL.
 - After a Redis error or a 150 ms timeout, requests bypass caching and singleflight. Repeats can consume quota or return 429.
 - Once Redis recovers, unexpired keys can serve hits again. Results generated during the outage may need regeneration.
-- I would add a circuit breaker, cap provider concurrency and budget database connections across replicas. Each generation holds a connection and a row lock while waiting for the provider.
+- I would add a circuit breaker, cap provider concurrency and budget database connections across replicas. Generations hold no connection or row lock while waiting for the provider.

@@ -13,7 +13,7 @@ export interface AiProvider {
 }
 
 export interface GenerationStore {
-  // Run produce only with quota available. Commit the charge and new entry together.
+  // Reserve quota before running produce. Refund it if produce or saving the entry fails.
   createWithQuota(user: string, prompt: string, limit: number, produce: () => Promise<string>): Promise<Entry | null>;
   saveCached(user: string, prompt: string, result: string): Promise<Entry>;
   recent(user: string, count: number, before?: Cursor): Promise<Entry[]>;
