@@ -32,7 +32,7 @@ async function bestEffort<T>(operation: Promise<T>) {
   }
 }
 
-const LEASE_MS = 5000;
+const LEASE_MS = 10_000; // Covers a wait for quota followed by a provider timeout.
 const WAIT_MS = LEASE_MS + 500; // Allow one takeover after a crash.
 const RESULT_SECONDS = 600;
 

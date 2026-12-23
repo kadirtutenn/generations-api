@@ -6,7 +6,7 @@ import { Pool } from 'pg';
 import { buildApp } from '../src/adapters/http.ts';
 import { createRedisClient, keysFor, redisCache } from '../src/adapters/redis.ts';
 import { postgresStore } from '../src/adapters/postgres.ts';
-import { generations } from '../src/core/generations.ts';
+import { generations, QuotaExceeded } from '../src/core/generations.ts';
 import type { AiProvider } from '../src/core/ports.ts';
 
 const url = '/v1/generations';
@@ -51,9 +51,16 @@ function post(user: string, prompt: unknown, server = app) {
 async function counts(user: string) {
   const { rows } = await db.query(`
     SELECT (SELECT count(*)::int FROM generations WHERE user_id = $1) AS entries,
-           (SELECT coalesce(sum(used), 0)::int FROM daily_usage WHERE user_id = $1
+           (SELECT count(*)::int FROM quota_slots WHERE user_id = $1
              AND utc_day = (now() AT TIME ZONE 'UTC')::date) AS used`, [user]);
   return rows[0];
+}
+
+async function charge(user: string, slots: number, daysAgo = 0) {
+  await db.query(`
+    INSERT INTO quota_slots (user_id, utc_day, slot, token)
+    SELECT $1, (now() AT TIME ZONE 'UTC')::date - $3::int, slot, gen_random_uuid()
+    FROM generate_series(1, $2::int) AS slot`, [user, slots, daysAgo]);
 }
 
 test('ten cold requests across two instances share five slots, then a hit is still free', async () => {
@@ -98,7 +105,7 @@ test('normalization shares the result across users but history keeps their spell
 
 test('failed calls are refunded even at the last slot and never populate Redis', async () => {
   const user = randomUUID();
-  await db.query("INSERT INTO daily_usage VALUES ($1, (now() AT TIME ZONE 'UTC')::date, 4)", [user]);
+  await charge(user, 4);
   const start = calls.length;
   for (const prefix of ['error', 'timeout', 'error', 'timeout']) {
     const response = await post(user, prefix + user);
@@ -137,6 +144,62 @@ test('pending provider calls run in parallel without holding database connection
   } finally {
     await small.end();
   }
+});
+
+test('a request waits for the last pending slot and takes it when that generation fails', async () => {
+  const user = randomUUID();
+  await charge(user, 4);
+  const firstCalled = Promise.withResolvers<void>();
+  const fail = Promise.withResolvers<never>();
+  const prompts: string[] = [];
+  const service = generations({
+    store: postgresStore(db), cache: redisCache(first.redis),
+    provider: {
+      async generate(prompt) {
+        prompts.push(prompt);
+        firstCalled.resolve();
+        return prompt.startsWith('fails') ? fail.promise : prompt;
+      },
+    },
+  });
+  const failing = assert.rejects(service.generate(user, 'fails' + user));
+  await firstCalled.promise;
+  const waiting = service.generate(user, user);
+  await wait(60);
+  assert.equal(prompts.length, 1);
+  fail.reject(new Error('test failure'));
+  await failing;
+  assert.equal((await waiting).cached, false);
+  assert.deepEqual(await counts(user), { entries: 1, used: 5 });
+  await assert.rejects(service.generate(user, user + '2'), QuotaExceeded);
+});
+
+test('a crashed generation gives its slot back when the reservation expires', async () => {
+  const user = randomUUID();
+  await charge(user, 5);
+  await db.query(`UPDATE quota_slots SET expires_at = now() + interval '80 milliseconds'
+                  WHERE user_id = $1 AND slot = 3`, [user]);
+  assert.equal((await post(user, user)).statusCode, 201);
+  assert.equal((await post(user, user + '2')).statusCode, 429);
+  assert.deepEqual(await counts(user), { entries: 1, used: 5 });
+});
+
+test('a generation that lost its reservation cannot exceed the quota', async () => {
+  const user = randomUUID();
+  await charge(user, 4);
+  const service = generations({
+    store: postgresStore(db), cache: redisCache(first.redis),
+    provider: {
+      async generate() {
+        // Simulate expiry and another request charging the same slot.
+        await db.query(`UPDATE quota_slots SET token = gen_random_uuid(), expires_at = NULL
+                        WHERE user_id = $1 AND slot = 5`, [user]);
+        return 'late';
+      },
+    },
+  });
+  await assert.rejects(service.generate(user, user), /reservation expired/);
+  assert.deepEqual(await counts(user), { entries: 0, used: 5 });
 });
 
 test('history uses both keys, isolates users and ignores newer inserts between pages', async () => {
@@ -187,7 +250,7 @@ test('invalid requests have no side effects and length counts Unicode code point
 
 test('yesterday’s quota does not need a reset job', async () => {
   const user = randomUUID();
-  await db.query("INSERT INTO daily_usage VALUES ($1, (now() AT TIME ZONE 'UTC')::date - 1, 5)", [user]);
+  await charge(user, 5, 1);
   assert.equal((await post(user, user)).statusCode, 201);
   assert.deepEqual(await counts(user), { entries: 1, used: 1 });
 });
@@ -208,7 +271,7 @@ test('a failed history insert cannot leave a charge or a cached result', async (
 
 test('singleflight shares the last slot across ten equivalent requests on two instances', async () => {
   const user = randomUUID();
-  await db.query("INSERT INTO daily_usage VALUES ($1, (now() AT TIME ZONE 'UTC')::date, 4)", [user]);
+  await charge(user, 4);
   const start = calls.length;
   const prompts = Array.from({ length: 10 }, (_, i) => i % 2 ? ` Merhaba  ${user} ` : `MERHABA ${user}`);
   const responses = await Promise.all(prompts.map((prompt, i) =>
@@ -265,7 +328,7 @@ test('a late owner cannot overwrite the result or release a newer lease', async 
 
 test('an exhausted user releases the lease and a different user can populate the shared cache', async () => {
   const user = randomUUID();
-  await db.query("INSERT INTO daily_usage VALUES ($1, (now() AT TIME ZONE 'UTC')::date, 5)", [user]);
+  await charge(user, 5);
   const start = calls.length;
   assert.equal((await post(user, user)).statusCode, 429);
   assert.equal(calls.length, start);

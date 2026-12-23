@@ -33,7 +33,7 @@ flowchart LR
     Core-->AiProvider-->FakeProvider
 ```
 
-The [core](src/core/generations.ts) passes a callback to the [PostgreSQL adapter](src/adapters/postgres.ts) so generation starts only after a conditional UPSERT reserves quota. Concurrent writers serialize on the user’s daily row. Failures refund the slot; a crash mid-generation loses it until UTC midnight.
+The [core](src/core/generations.ts) passes a callback to the [PostgreSQL adapter](src/adapters/postgres.ts) so generation starts only after reserving one of five daily slots. Their primary key prevents concurrent overspending. Failures free slots; crashed reservations expire after ten seconds.
 
 [Redis](src/adapters/redis.ts) shares results across users by normalized prompt for ten minutes. Singleflight coalesces matching requests from the same user. Lease expiry can cause duplicate work.
 
@@ -53,7 +53,7 @@ Execution Time: 0.029 ms
 
 ## Delivery
 
-Implementation took about 30 minutes before review. Codex assisted with design, code and tests. Verification included 13 integration tests, an API crash and a Redis pause.
+Implementation took about 30 minutes before review. Codex assisted with design, code and tests. Verification included 16 integration tests, an API crash and a Redis pause.
 
 ## What if Redis goes down for one minute across ten instances?
 
